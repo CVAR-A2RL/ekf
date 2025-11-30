@@ -215,10 +215,17 @@ public:
   /**
    * @brief Compute the process noise covariance matrix.
    *
+   * Uses the OpenVINS-style G*Qc*G^T formulation where:
+   * - Qc is the continuous-time noise covariance
+   * - G is the noise Jacobian that depends on current orientation
+   *
    * @param dt (double) The time step.
+   * @param orientation (Eigen::Vector3d) Current orientation (roll, pitch, yaw).
    * @return The process noise covariance matrix.
    */
-  Covariance compute_process_noise_covariance(double dt);
+  Covariance compute_process_noise_covariance(
+    double dt,
+    const Eigen::Vector3d & orientation);
 
 
   /**

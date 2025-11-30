@@ -214,44 +214,68 @@ Eigen::Vector<double, 4> EKFWrapper::get_noise_parameters()
 
 
 Covariance EKFWrapper::compute_process_noise_covariance(
-  double dt)
+  double dt,
+  const Eigen::Vector3d & orientation)
 {
-  Eigen::Matrix<double, 15, 15> process_noise_covariance =
-    Eigen::Matrix<double, 15, 15>::Zero();
-  Eigen::Matrix3d q_pp =
-    pow(accelerometer_noise_density_, 2) *
-    pow(dt, 3) /
-    3.0 *
-    Eigen::Matrix3d::Identity();
-  Eigen::Matrix3d q_pv =
-    pow(accelerometer_noise_density_, 2) *
-    pow(dt, 2) /
-    2.0 *
-    Eigen::Matrix3d::Identity();
-  Eigen::Matrix3d q_vv =
-    pow(accelerometer_noise_density_, 2) *
-    dt *
-    Eigen::Matrix3d::Identity();
-  Eigen::Matrix3d q_ww =
-    pow(gyroscope_noise_density_, 2) *
-    dt *
-    Eigen::Matrix3d::Identity();
-  Eigen::Matrix3d q_baba =
-    pow(accelerometer_random_walk_, 2) *
-    dt *
-    Eigen::Matrix3d::Identity();
-  Eigen::Matrix3d q_bwbw =
-    pow(gyroscope_random_walk_, 2) *
-    dt *
-    Eigen::Matrix3d::Identity();
+  // Compute rotation matrix from body to world frame (ZYX Euler: yaw, pitch, roll)
+  double roll = orientation[0];
+  double pitch = orientation[1];
+  double yaw = orientation[2];
 
-  process_noise_covariance.block<3, 3>(0, 0) = q_pp;
-  process_noise_covariance.block<3, 3>(0, 3) = q_pv;
-  process_noise_covariance.block<3, 3>(3, 0) = q_pv;
-  process_noise_covariance.block<3, 3>(3, 3) = q_vv;
-  process_noise_covariance.block<3, 3>(6, 6) = q_ww;
-  process_noise_covariance.block<3, 3>(9, 9) = q_baba;
-  process_noise_covariance.block<3, 3>(12, 12) = q_bwbw;
+  double cr = cos(roll);
+  double sr = sin(roll);
+  double cp = cos(pitch);
+  double sp = sin(pitch);
+  double cy = cos(yaw);
+  double sy = sin(yaw);
+
+  // Rotation matrix R (body to world)
+  Eigen::Matrix3d R;
+  R << cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr,
+    sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr,
+    -sp, cp * sr, cp * cr;
+
+  // Continuous-time noise covariance Qc (12x12)
+  // Layout: [gyro_noise(3), accel_noise(3), gyro_bias_rw(3), accel_bias_rw(3)]
+  // Using OpenVINS-style continuous-to-discrete conversion (Trawny tech report Eq. 129-130)
+  Eigen::Matrix<double, 12, 12> Qc = Eigen::Matrix<double, 12, 12>::Zero();
+  Qc.block<3, 3>(0, 0) = pow(gyroscope_noise_density_, 2) / dt * Eigen::Matrix3d::Identity();
+  Qc.block<3, 3>(3, 3) = pow(accelerometer_noise_density_, 2) / dt * Eigen::Matrix3d::Identity();
+  Qc.block<3, 3>(6, 6) = pow(gyroscope_random_walk_, 2) * dt * Eigen::Matrix3d::Identity();
+  Qc.block<3, 3>(9, 9) = pow(accelerometer_random_walk_, 2) * dt * Eigen::Matrix3d::Identity();
+
+  // Noise Jacobian G (15x12)
+  // Maps continuous noise [n_w, n_a, n_bw, n_ba] to state derivative
+  // State: [p, v, theta, b_a, b_w]
+  // G matrix structure:
+  //   - Position affected by accel noise through double integration: -0.5 * R * dt^2
+  //   - Velocity affected by accel noise: -R * dt
+  //   - Orientation affected by gyro noise: -dt (simplified, ignoring Jr_so3 for small angles)
+  //   - Accel bias affected by accel bias random walk: I
+  //   - Gyro bias affected by gyro bias random walk: I
+  Eigen::Matrix<double, 15, 12> G = Eigen::Matrix<double, 15, 12>::Zero();
+
+  // Position row (indices 0-2): affected by accelerometer noise
+  G.block<3, 3>(0, 3) = -0.5 * R * dt * dt;
+
+  // Velocity row (indices 3-5): affected by accelerometer noise
+  G.block<3, 3>(3, 3) = -R * dt;
+
+  // Orientation row (indices 6-8): affected by gyroscope noise
+  G.block<3, 3>(6, 0) = -Eigen::Matrix3d::Identity() * dt;
+
+  // Accelerometer bias row (indices 9-11): affected by accel bias random walk
+  G.block<3, 3>(9, 9).setIdentity();
+
+  // Gyroscope bias row (indices 12-14): affected by gyro bias random walk
+  G.block<3, 3>(12, 6).setIdentity();
+
+  // Compute discrete process noise: Qd = G * Qc * G^T
+  Eigen::Matrix<double, 15, 15> process_noise_covariance = G * Qc * G.transpose();
+
+  // Ensure symmetry
+  process_noise_covariance = 0.5 * (process_noise_covariance + process_noise_covariance.transpose());
+
   Covariance pnc = Covariance();
   std::array<double, Covariance::size> process_noise_covariance_array;
   for (std::size_t i = 0; i < Covariance::size; ++i) {
@@ -434,8 +458,14 @@ void EKFWrapper::predict(
   const Input & input,
   const double & dt)
 {
+  // Get current orientation from state for process noise computation
+  Eigen::Vector3d orientation(
+    ekf_data_.state.data[State::ROLL],
+    ekf_data_.state.data[State::PITCH],
+    ekf_data_.state.data[State::YAW]);
+
   Covariance process_noise_covariance =
-    compute_process_noise_covariance(dt);
+    compute_process_noise_covariance(dt, orientation);
 
   arg_[1] = input.data.data();
   arg_[3] = &dt;
